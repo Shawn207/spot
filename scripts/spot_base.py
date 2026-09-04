@@ -82,6 +82,7 @@ class yolo_seg:
         self.img_resized = None
         self.bridge = CvBridge()
         self.img_sub = rospy.Subscriber('/spot_image', Image, self.image_callback)
+        # self.img_sub = rospy.Subscriber('/rgb_spot', Image, self.image_callback)            # 0825 insta360 psudeo
         self.yolo_vis_pub = rospy.Publisher('/yolo/visualization', Image, queue_size=10)
         self.yolo_mask_pub = rospy.Publisher('/yolo/mask', Image, queue_size=10)
         self.yolo_detect_pub = rospy.Publisher('/yolo/detection', Detection2DArray, queue_size=10)        
@@ -163,6 +164,7 @@ class yolo_seg:
  
 
     def image_callback(self, data):
+        print("enter image callback")
         try:
             cv_img = self.bridge.imgmsg_to_cv2(data, "bgr8")
 
@@ -174,6 +176,7 @@ class yolo_seg:
         start_time = time.time()
         results = self.model.predict(source=cv_img, save=False, save_txt=False, stream=True, verbose=False)
         # self.plot(results)
+        print("sub img")
         self.publish_results(results)
 
     # make bounding box and semantic mask msg from yolo results->Detection2DArray
@@ -224,7 +227,7 @@ class spotMoveBase:
         self.img = None
         self.img_received = False
         self.heading = None
-        self.v_lin = 0.55
+        self.v_lin = 0.35
         self.v_ang = 0.5
         self.mobility_params = self.set_mobility_params(self.v_lin, self.v_lin, self.v_ang, -self.v_lin, -self.v_lin, -self.v_ang)
         self.position = None
@@ -263,6 +266,8 @@ class spotMoveBase:
         rospy.Subscriber("/spot/sit", Bool, self.sit_callback)
         rospy.Subscriber("/spot/stand", Bool, self.stand_callback)
         rospy.Subscriber("/spot/body_pose", Twist, self.body_pose_callback)
+        # (08/28) planner 6-DoF posture bridge (roll/pitch never reached the API before)
+        rospy.Subscriber("/spot/posture", PoseStamped, self.posture_callback)
         self.teleop_feedback_pub = rospy.Publisher('/spot/teleop_feedback', String, queue_size=10)
 
         rospy.Timer(rospy.Duration(0.03), self.odom_pub_timer_callback)
@@ -273,18 +278,25 @@ class spotMoveBase:
             self.yolo = yolo_seg()
             rospy.loginfo("Initialized YOLOv8 detector only")
         elif self.detection_model == "yolov7-sam2":
-            # SAM2 instance
-            self.yolov7_sam2_detector = YOLOv7(detection_model=self.detection_model)
-            rospy.loginfo("Initialized YOLOv7+SAM2 detector only")
+            # SAM2 instance. Forward the dual-fisheye config explicitly so it can be set on spot_base
+            # (rosrun spot spot_base.py _detection_model:=yolov7-sam2 _dual_fisheye:=true _fisheye_width:=1440).
+            _dual = rospy.get_param("~dual_fisheye", False)
+            _wf = int(rospy.get_param("~fisheye_width", 1440))
+            self.yolov7_sam2_detector = YOLOv7(detection_model=self.detection_model, dual_fisheye=_dual, fisheye_width=_wf)
+            rospy.loginfo("Initialized YOLOv7+SAM2 detector (dual_fisheye=%s, Wf=%d); visualization on /yolov7_sam2/visualization" % (_dual, _wf))
         elif self.detection_model == "v7+v8":
             # Initialize both detectors for parallel operation with shared topic routing
+            _dual = rospy.get_param("~dual_fisheye", False)
+            _wf = int(rospy.get_param("~fisheye_width", 1440))
             self.yolo = yolo_seg()
-            self.yolov7_sam2_detector = YOLOv7(detection_model=self.detection_model)
-            rospy.loginfo("Both detectors will publish to /yolo/detection for unified detection stream")
+            self.yolov7_sam2_detector = YOLOv7(detection_model=self.detection_model, dual_fisheye=_dual, fisheye_width=_wf)
+            rospy.loginfo("Both detectors will publish to /yolo/detection for unified detection stream (yolov7-sam2 dual_fisheye=%s)" % _dual)
 
         self.bridge = CvBridge()
         # spot.set_screen('pano_full')
-        self.startMonitor(spot.hostname, spot.robot)
+        
+        # 0825
+        # self.startMonitor(spot.hostname, spot.robot)
 
         rospy.Timer(rospy.Duration(0.1), self.raw_img_callback)
 
@@ -476,6 +488,46 @@ class spotMoveBase:
             command=body_pose_cmd,
             end_time_secs=time.time() + 1.0
         )
+
+    def posture_callback(self, msg):
+        """(08/28) planner 6-DoF posture bridge: /spot/posture (PoseStamped,
+        world-frame quaternion from sa_exploration_node) -> Spot synchro_stand
+        body pose. The sim's spot_kinematic consumed this topic directly; the
+        real driver only listened on /spot/body_pose (Twist), so planner
+        roll/pitch NEVER reached the Spot API until this bridge. Pose xyz is
+        IGNORED (position comes from /spot/waypoint); yaw becomes a
+        footprint-relative offset from the current body yaw."""
+        if self.is_teleop_active():
+            rospy.loginfo_throttle(2.0, "Teleop active - ignoring /spot/posture")
+            return
+        q = msg.pose.orientation
+        sinr_cosp = 2.0 * (q.w * q.x + q.y * q.z)
+        cosr_cosp = 1.0 - 2.0 * (q.x * q.x + q.y * q.y)
+        roll = math.atan2(sinr_cosp, cosr_cosp)
+        sinp = max(-1.0, min(1.0, 2.0 * (q.w * q.y - q.z * q.x)))
+        pitch = math.asin(sinp)
+        yaw_world = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                               1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        try:
+            _, cur_q = self.get_location()
+            cur_yaw = math.atan2(2.0 * (cur_q.w * cur_q.z + cur_q.x * cur_q.y),
+                                 1.0 - 2.0 * (cur_q.y * cur_q.y + cur_q.z * cur_q.z))
+            yaw_off = (yaw_world - cur_yaw + math.pi) % (2.0 * math.pi) - math.pi
+        except Exception:
+            yaw_off = 0.0
+        LIM = 0.52  # rad ~30 deg: Spot stand envelope == planner posture list max
+        roll = max(-LIM, min(LIM, roll))
+        pitch = max(-LIM, min(LIM, pitch))
+        yaw_off = max(-LIM, min(LIM, yaw_off))
+        rospy.loginfo("Posture cmd: roll %.1f pitch %.1f yaw_off %.1f deg",
+                      math.degrees(roll), math.degrees(pitch), math.degrees(yaw_off))
+        cmd = RobotCommandBuilder.synchro_stand_command(
+            body_height=0.0,
+            footprint_R_body=bosdyn.geometry.EulerZXY(roll=roll, pitch=pitch, yaw=yaw_off))
+        spot.robot_command_client.robot_command(
+            lease=None, command=cmd, end_time_secs=time.time() + 3.0)
+        self.teleop_feedback_pub.publish(String(
+            "Posture r%.0f p%.0f y%.0f" % (math.degrees(roll), math.degrees(pitch), math.degrees(yaw_off))))
 
     def goal_pose_sub_callback(self, msg):
         if self.is_teleop_active():
