@@ -15,6 +15,7 @@ import cv2
 import time
 import math
 import threading
+import traceback
 import time
 import bosdyn.client
 import bosdyn.client.lease
@@ -26,6 +27,7 @@ from nav_msgs.msg import Path
 from std_msgs.msg import Bool
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from nav_msgs.msg import Odometry
+from std_srvs.srv import Trigger, TriggerResponse
 from bosdyn.client.graph_nav import GraphNavClient
 from bosdyn.client.math_helpers import Quat, SE3Pose
 from bosdyn.client.frame_helpers import get_vision_tform_body
@@ -231,6 +233,11 @@ class spotMoveBase:
         self.v_ang = 0.5
         self.mobility_params = self.set_mobility_params(self.v_lin, self.v_lin, self.v_ang, -self.v_lin, -self.v_lin, -self.v_ang)
         self.position = None
+        self.thresh_rotate_angle_diff = 0.03
+        # (09/07) wall-clock deadline of the in-flight rotation command: the
+        # status timer gives up on a rotation that never reports AT_GOAL /
+        # TIMED_OUT and sends the move command instead
+        self.rotate_deadline = None
 
         # goal mode flag
         self.goal_mode = "subscribe"
@@ -270,8 +277,36 @@ class spotMoveBase:
         rospy.Subscriber("/spot/posture", PoseStamped, self.posture_callback)
         self.teleop_feedback_pub = rospy.Publisher('/spot/teleop_feedback', String, queue_size=10)
 
-        rospy.Timer(rospy.Duration(0.03), self.odom_pub_timer_callback)
-        rospy.Timer(rospy.Duration(0.05), self.move_status_check_timer_callback)
+        # (09/07) software odometry reset. The Spot API (bosdyn-client 4.0.3) has
+        # no RPC to reset the odom/vision frames (their origin is fixed at robot
+        # boot; the only Reset RPC is power.ResetSafetyStop), so the reset is done
+        # here: map_tform_vision_ re-bases the vision frame so that the robot's
+        # pose at reset time becomes the ROS "map" origin (x=y=0, yaw=0; z is
+        # kept unless ~reset_odom_z is true). Everything published (/spot/odom,
+        # /spot/pose, TF map->spot_base) and every goal received in the map
+        # frame goes through this transform, so the planner never sees the raw
+        # vision frame. NOTE: the ouster LiDAR mapping node aligns its own map to
+        # /spot/odom only during its init window -> reset BEFORE starting the
+        # lidar stack, or restart it afterwards (/cloud_registered would be off).
+        self.odom_reset_lock = threading.Lock()
+        self.map_tform_vision = None    # SE3Pose, None = identity (raw vision frame)
+        self.vision_tform_map = None
+        self.reset_odom_z = rospy.get_param("~reset_odom_z", False)
+        rospy.Subscriber("/spot/reset_odom", Bool, self.reset_odom_callback)
+        rospy.Service("/spot/reset_odometry", Trigger, self.reset_odom_service)
+
+        if rospy.get_param("~reset_odom_on_start", False):
+            self.reset_odom("startup (~reset_odom_on_start)")
+
+        # (09/07) rospy.Timer does NOT catch exceptions from its callback: one
+        # raised RPC error kills the timer thread for good. That silently killed
+        # move_status_check (run 02:50, t~36 s): every later rotation command
+        # "never completed", no move command was ever sent again, the stale
+        # rotate_flag blocked the next launch's first waypoint too. Guard both.
+        rospy.Timer(rospy.Duration(0.03),
+                    lambda ev: self._guarded("odom_pub_timer_callback", self.odom_pub_timer_callback, ev))
+        rospy.Timer(rospy.Duration(0.05),
+                    lambda ev: self._guarded("move_status_check_timer_callback", self.move_status_check_timer_callback, ev))
 
         # Initialize detectors with detection_model parameter for topic routing
         if self.detection_model == "yolov8":
@@ -434,6 +469,12 @@ class spotMoveBase:
         tf.transform.rotation.w = quaternion.w
         self.tf_broadcaster.sendTransform(tf)
 
+    def _guarded(self, name, fn, event):
+        try:
+            fn(event)
+        except Exception:  # pylint: disable=broad-except
+            rospy.logerr_throttle(2.0, "%s raised, timer kept alive:\n%s" % (name, traceback.format_exc()))
+
     def is_teleop_active(self):
         if self.teleop_last_heartbeat is None:
             return False
@@ -508,8 +549,9 @@ class spotMoveBase:
         pitch = math.asin(sinp)
         yaw_world = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
                                1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        cur_pos = None
         try:
-            _, cur_q = self.get_location()
+            cur_pos, cur_q = self.get_location()
             cur_yaw = math.atan2(2.0 * (cur_q.w * cur_q.z + cur_q.x * cur_q.y),
                                  1.0 - 2.0 * (cur_q.y * cur_q.y + cur_q.z * cur_q.z))
             yaw_off = (yaw_world - cur_yaw + math.pi) % (2.0 * math.pi) - math.pi
@@ -526,8 +568,50 @@ class spotMoveBase:
             footprint_R_body=bosdyn.geometry.EulerZXY(roll=roll, pitch=pitch, yaw=yaw_off))
         spot.robot_command_client.robot_command(
             lease=None, command=cmd, end_time_secs=time.time() + 3.0)
+        # (09/04) Spot runs ONE mobility command at a time: this stand command
+        # PREEMPTS any in-flight se2 trajectory, and the robot never resumes a
+        # preempted command on its own. The body pose also persists past
+        # end_time_secs until the next mobility command. Without the reset
+        # below, the planner's re-send of the SAME waypoint after its posture
+        # dwell was dropped by the duplicate check in _process_goal_msg, the
+        # dead cmd_id was polled forever, and the robot stayed tilted and
+        # parked until a DIFFERENT waypoint arrived (12-15 s per posture in the
+        # 20260904_135750 run, i.e. the planner's no-progress watchdog).
+        self._forget_trajectory("posture command preempted the trajectory", cur_pos)
         self.teleop_feedback_pub.publish(String(
             "Posture r%.0f p%.0f y%.0f" % (math.degrees(roll), math.degrees(pitch), math.degrees(yaw_off))))
+
+    def _current_position_goal(self, cur_pos=None):
+        """[x, y, 0] of the robot right now, used to reset the duplicate-check
+        cache (self.goal). Deliberately NOT [0, 0, 0]: if any stale path ever
+        called send_move_command with the cached goal, [0, 0, 0] would walk the
+        robot to the map origin, while the current position is a no-op. It is
+        also never None, so the status timer (another thread) cannot crash on
+        self.goal[0]."""
+        if cur_pos is None:
+            try:
+                cur_pos, _ = self.get_location()
+            except Exception:  # pylint: disable=broad-except
+                cur_pos = None
+        if cur_pos is not None:
+            return [cur_pos.x, cur_pos.y, 0]
+        if self.position is not None:
+            return [self.position[0], self.position[1], 0]
+        return [0., 0., 0.]
+
+    def _forget_trajectory(self, reason, cur_pos=None):
+        """Drop the tracked trajectory / rotation command ids and reset the
+        duplicate-check cache to the current position, so the NEXT
+        /spot/waypoint is accepted and re-issued as a fresh command even when
+        it is identical to the last accepted goal. Used after anything that
+        overrides the trajectory on the robot side (posture stand command,
+        override feedback, teleop release)."""
+        self.cmd_id = None
+        self.rotate_cmd_id = None
+        self.rotate_flag = False
+        self.goal = self._current_position_goal(cur_pos)
+        rospy.logwarn("%s: trajectory forgotten, duplicate-check cache reset to current position (%.2f, %.2f); "
+                      "next /spot/waypoint will be re-issued", reason, self.goal[0], self.goal[1])
 
     def goal_pose_sub_callback(self, msg):
         if self.is_teleop_active():
@@ -572,14 +656,21 @@ class spotMoveBase:
         rospy.loginfo(f"waypoint ({mode}): x: {self.goal[0]}, y: {self.goal[1]}")
 
         dyaw = self.heading
-        if abs(current_heading - self.heading) < 0.2:
+        if abs(current_heading - self.heading) < self.thresh_rotate_angle_diff:
+            if self.rotate_flag or self.rotate_cmd_id is not None:
+                # (09/07) a rotation from an EARLIER goal is superseded by this goal
+                rospy.logwarn("new goal is already aligned: clearing stale rotate state (cmd %s)", self.rotate_cmd_id)
+            self.rotate_flag = False
+            self.rotate_cmd_id = None
+            self.rotate_deadline = None
             self.send_move_command()
         else:
             if mode == "click":
                 rospy.loginfo("yaw angle difference > 0.2, rotate before move.")
             self.rotate_flag = True
+            vx, vy, vyaw = self._map_to_vision_se2(current_x, current_y, dyaw)
             rotate_cmd = RobotCommandBuilder.synchro_se2_trajectory_point_command(
-                goal_x=current_x, goal_y=current_y, goal_heading=dyaw,
+                goal_x=vx, goal_y=vy, goal_heading=vyaw,
                 frame_name=frame_name, params=self.mobility_params)
 
             rotate_end_time = 1.5 * (abs(current_heading - self.heading) / self.v_ang)
@@ -587,6 +678,7 @@ class spotMoveBase:
             self.rotate_cmd_id = spot.robot_command_client.robot_command(
                 lease=None, command=rotate_cmd,
                 end_time_secs=time.time() + rotate_end_time)
+            self.rotate_deadline = time.time() + rotate_end_time + 2.0
             rospy.loginfo(f"rotation command request sent: {dyaw}")
 
     def send_move_command(self):
@@ -598,8 +690,9 @@ class spotMoveBase:
 
         # send move command after rotated to desired heading
         if self.rotate_flag == False:
+            vx, vy, vyaw = self._map_to_vision_se2(dx, dy, dyaw)
             robot_cmd = RobotCommandBuilder.synchro_se2_trajectory_point_command(
-                goal_x=dx, goal_y=dy, goal_heading=dyaw,
+                goal_x=vx, goal_y=vy, goal_heading=vyaw,
                 frame_name=frame_name, params=self.mobility_params)
             # calculate move end time and send move cmd
             end_time = 2.0 * (math.sqrt((dx - self.position[0])**2 + (dy - self.position[1])**2)/self.v_lin)
@@ -649,8 +742,9 @@ class spotMoveBase:
                 self.pending_goal_msg = None
                 self.pending_goal_mode = None
                 # Reset cached goal so the duplicate-check in _process_goal_msg
-                # does not reject this replay.
-                self.goal = [0., 0., 0.]
+                # does not reject this replay. (09/04) current position instead
+                # of [0,0,0]: a stale goal can then never point at the map origin.
+                self.goal = self._current_position_goal()
                 rospy.logwarn("Teleop released — resuming with buffered waypoint")
                 self._process_goal_msg(pending_msg, pending_mode)
             else:
@@ -688,11 +782,21 @@ class spotMoveBase:
 
             if rot_mobility_feedback.status != RobotCommandFeedbackStatus.STATUS_PROCESSING:
                 # print(f"current rotation command id {self.rotate_cmd_id}, status: {rot_mobility_feedback.status}")
+                # (09/04) status 2 = STATUS_COMMAND_OVERRIDDEN: another mobility
+                # command (posture stand, teleop, a newer waypoint) replaced this
+                # rotation, it will never finish. Previously it fell through and
+                # stayed pending forever. Do NOT chain the move command: whatever
+                # overrode us owns the robot now; the next waypoint restarts us.
+                if rot_mobility_feedback.status == RobotCommandFeedbackStatus.STATUS_COMMAND_OVERRIDDEN:
+                    rospy.logwarn(f"rotate cmd {self.rotate_cmd_id} was overridden by another command; dropping it")
+                    self.rotate_flag = False
+                    self.rotate_cmd_id = None
+                    return
                 # if rotation command time out, print failed message and send move command
                 if rot_mobility_feedback.status == 3:
                     # calculate the difference between current heading and desired heading
                     diff = abs(current_heading - self.heading)
-                    if diff > 0.1:
+                    if diff > self.thresh_rotate_angle_diff:
                         # if rotation command time out and not reaching the goal, print failed message
                         print(f"rotate cmd {self.rotate_cmd_id} failed due to time out. Send move cmd.")
                     else:
@@ -711,8 +815,24 @@ class spotMoveBase:
                 # clear rotation command id
                 self.rotate_flag = False
                 self.rotate_cmd_id = None
+                self.rotate_deadline = None
                 # send move command
                 self.send_move_command()
+            elif self.rotate_cmd_id is not None and self.rotate_deadline is not None and time.time() > self.rotate_deadline:
+                # (09/07) neither AT_GOAL nor TIMED_OUT/OVERRIDDEN arrived within the
+                # command's end time + 2 s: do not wait forever, go on with the move
+                rospy.logwarn("rotate cmd %s gave no completion (mobility status %d, traj status %d) %.1f s past its end time; "
+                              "abandoning the rotation and sending the move cmd",
+                              self.rotate_cmd_id, rot_mobility_feedback.status, rot_traj_feedback.status,
+                              time.time() - self.rotate_deadline + 2.0)
+                self.rotate_flag = False
+                self.rotate_cmd_id = None
+                self.rotate_deadline = None
+                self.send_move_command()
+            elif self.rotate_cmd_id is not None and rot_mobility_feedback.status not in (
+                    RobotCommandFeedbackStatus.STATUS_PROCESSING, RobotCommandFeedbackStatus.STATUS_COMMAND_OVERRIDDEN, 3):
+                rospy.logwarn_throttle(2.0, "rotate cmd %s: unexpected mobility feedback status %d (traj status %d)",
+                                       self.rotate_cmd_id, rot_mobility_feedback.status, rot_traj_feedback.status)
 
         # check movement status
         if not self.cmd_id:
@@ -724,6 +844,14 @@ class spotMoveBase:
             traj_feedback = mobility_feedback.se2_trajectory_feedback
             if mobility_feedback.status != RobotCommandFeedbackStatus.STATUS_PROCESSING:
                 # print(f"current move command id {self.cmd_id}, status: {mobility_feedback.status}")
+                # (09/04) status 2 = STATUS_COMMAND_OVERRIDDEN: see the rotation
+                # branch. Drop the dead id (and log it) instead of polling forever.
+                if mobility_feedback.status == RobotCommandFeedbackStatus.STATUS_COMMAND_OVERRIDDEN:
+                    diff = math.sqrt((self.position[0] - self.goal[0])**2 + (self.position[1] - self.goal[1])**2)
+                    rospy.logwarn(f"move cmd {self.cmd_id} was overridden by another command; dropping it "
+                                  f"(goal ({self.goal[0]:.2f}, {self.goal[1]:.2f}) still {diff:.2f} m away)")
+                    self.cmd_id = None
+                    return
 
                 if mobility_feedback.status == 3:
                     # set reached goal tolerance to 0.15m
@@ -770,14 +898,62 @@ class spotMoveBase:
         return current_yaw, current_x, current_y, dyaw
 
     def get_location(self):
+        """Robot pose in the ROS map frame = (reset re-base) * vision_tform_body."""
         global robot_state_client
 
         curr_transforms = spot.robot_state_client.get_robot_state().kinematic_state.transforms_snapshot
         vision_tform_body = get_vision_tform_body(curr_transforms)
+        with self.odom_reset_lock:
+            map_tform_vision = self.map_tform_vision
+        map_tform_body = vision_tform_body if map_tform_vision is None else map_tform_vision * vision_tform_body
 
-        position = vision_tform_body.position
-        rot_quaternion = vision_tform_body.rotation
+        position = map_tform_body.position
+        rot_quaternion = map_tform_body.rotation
         return position, rot_quaternion
+
+    def _map_to_vision_se2(self, x, y, yaw):
+        """Goal (x, y, yaw) given in the ROS map frame -> Spot VISION frame,
+        which is the frame every se2 trajectory command is sent in."""
+        with self.odom_reset_lock:
+            vision_tform_map = self.vision_tform_map
+        if vision_tform_map is None:
+            return x, y, yaw
+        vision_tform_goal = vision_tform_map * SE3Pose(x, y, 0.0, Quat.from_yaw(yaw))
+        return vision_tform_goal.position.x, vision_tform_goal.position.y, vision_tform_goal.rotation.to_yaw()
+
+    def reset_odom(self, reason):
+        """Make the current body pose the map origin (x=y=0, yaw=0; z too if
+        ~reset_odom_z). Gravity-aligned: only the yaw of the body is used so a
+        pitched/rolled body at reset time does not tilt the map frame."""
+        transforms = spot.robot_state_client.get_robot_state().kinematic_state.transforms_snapshot
+        vision_tform_body = get_vision_tform_body(transforms)
+        yaw = vision_tform_body.rotation.to_yaw()
+        z = vision_tform_body.position.z if self.reset_odom_z else 0.0
+        vision_tform_origin = SE3Pose(vision_tform_body.position.x, vision_tform_body.position.y, z, Quat.from_yaw(yaw))
+        with self.odom_reset_lock:
+            self.vision_tform_map = vision_tform_origin
+            self.map_tform_vision = vision_tform_origin.inverse()
+        rospy.logwarn("Odometry reset (%s): map origin set at vision (%.2f, %.2f, %.2f) yaw %.1f deg%s",
+                      reason, vision_tform_body.position.x, vision_tform_body.position.y, vision_tform_body.position.z,
+                      math.degrees(yaw), "" if self.reset_odom_z else " (z kept)")
+        # the duplicate-check cache and any tracked goal are in the OLD map frame
+        self._forget_trajectory("odometry reset")
+        self.teleop_feedback_pub.publish(String("Odometry reset"))
+
+    def reset_odom_callback(self, msg):
+        if msg.data:
+            try:
+                self.reset_odom("/spot/reset_odom")
+            except Exception as ex:  # pylint: disable=broad-except
+                rospy.logerr("Odometry reset failed: %s", ex)
+
+    def reset_odom_service(self, req):
+        try:
+            self.reset_odom("/spot/reset_odometry service")
+            return TriggerResponse(success=True, message="odometry reset: current pose is now the map origin")
+        except Exception as ex:  # pylint: disable=broad-except
+            rospy.logerr("Odometry reset failed: %s", ex)
+            return TriggerResponse(success=False, message=str(ex))
 
     def action(self):
         spot.stand()

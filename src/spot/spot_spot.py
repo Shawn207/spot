@@ -39,6 +39,7 @@ tilt = 0.0
 zoom = 1.0
 
 hostname = '10.0.0.3'
+# hostname = '192.168.80.3'
 
 command_client = None
 lease_client = None
@@ -78,8 +79,12 @@ def _connect():
     # parameters. The argument passed in is a string identifying the client.
     sdk = bosdyn.client.create_standard_sdk('CerlabSpotSDK')
 
+    print("create")
+
     # SpotCAM
     bosdyn.client.spot_cam.register_all_service_clients(sdk)
+
+    print("spot_cam")
     
     # A Robot object represents a single robot. Clients using the Boston
     # Dynamics API can manage multiple robots, but this tutorial limits
@@ -91,22 +96,29 @@ def _connect():
     # Clients need to authenticate to a robot before being able to use it.
     bosdyn.client.util.authenticate(robot)
 
+    print("authenticate")
+
     # spot Cam
     #sdk2 = bosdyn.client.create_standard_sdk('SPOTCameraSDK')
     #spot_cam.register_all_service_clients(sdk2)
     #cam = sdk2.create_robot("192.168.80.3")
     #robot.authenticate('user', 'scgau6g5w987')
-    robot.logger.info("ptz")
-    ptzCam = CameraService(robot)
+    # robot.logger.info("ptz")
+    # ptzCam = CameraService(robot)
+    # print("ptzCam = CameraService(robot)")
+
     # initialize ptz camera position (pan:180, tilt: 0, zoom: 1)
-    ptzCam.set_position_ptz(pan, tilt, zoom)
-    time.sleep(1)
+    # ptzCam.set_position_ptz(pan, tilt, zoom)
+    # print("ptzCam.set_position_ptz(pan, tilt, zoom)")
+    # time.sleep(1)
     
     # Establish time sync with the robot. This kicks off a background thread to establish time sync.
     # Time sync is required to issue commands to the robot. After starting time sync thread, block
     # until sync is established.
     robot.logger.info("waiting for time sync...")
     robot.time_sync.wait_for_sync()
+
+    print("robot.time_sync.wait_for_sync()")
 
     robot.logger.info("sync established.")
     # Verify the robot is not estopped and that an external application has registered and holds

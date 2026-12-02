@@ -151,10 +151,20 @@ Default speed: **0.3 m/s linear**, **0.2 rad/s angular**. Range: 0.1 – 1.5 m/s
 | Sub | `/spot/sit` | `Bool` | Sit command from teleop |
 | Sub | `/spot/stand` | `Bool` | Stand command from teleop |
 | Sub | `/spot/body_pose` | `Twist` | Body pose from teleop (`linear.z`=height, `angular.xyz`=roll/pitch/yaw) |
+| Sub | `/spot/reset_odom` | `Bool` | `true` = reset odometry: current pose becomes the map origin (x=y=0, yaw=0) |
+| Srv | `/spot/reset_odometry` | `std_srvs/Trigger` | Same reset as a service (`rosservice call /spot/reset_odometry`) |
 | Pub | `/spot/odom` | `Odometry` | Robot odometry at 33 Hz |
 | Pub | `/spot/pose` | `PoseStamped` | Robot pose at 33 Hz |
 | Pub | `/spot_image` | `Image` | Camera feed at 10 Hz |
 | Pub | `/spot/teleop_feedback` | `String` | Feedback messages to teleop node |
+
+**Odometry reset.** The Spot API has no RPC to reset its odom/vision frames (their origin is fixed at
+robot boot), so `spot_base.py` re-bases the vision frame in software: after a reset, `/spot/odom`,
+`/spot/pose`, TF `map->spot_base` and every incoming goal are expressed relative to the body pose at
+reset time (gravity-aligned: only x, y, yaw; z is kept unless `_reset_odom_z:=true`).
+`rosrun spot spot_base.py _reset_odom_on_start:=true` resets once at node start. Do the reset BEFORE
+starting the ouster LiDAR mapping stack (it aligns its map to `/spot/odom` only during its init window),
+or restart the LiDAR stack after a reset; the planner's occupancy map must also be restarted.
 
 ### spot_teleop_keyboard.py
 
