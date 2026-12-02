@@ -19,6 +19,7 @@ find_package(catkin REQUIRED COMPONENTS
   message_generation
   pcl_conversions
   tf2_ros
+  dynamic_reconfigure
 )
 
 find_package(OpenCV REQUIRED)
@@ -99,10 +100,10 @@ generate_messages(
 ##     and list every .cfg file to be processed
 
 ## Generate dynamic reconfigure parameters in the 'cfg' folder
-# generate_dynamic_reconfigure_options(
-#   cfg/DynReconf1.cfg
-#   cfg/DynReconf2.cfg
-# )
+## (must come after catkin_python_setup() and before catkin_package())
+generate_dynamic_reconfigure_options(
+  cfg/Detector.cfg
+)
 
 ###################################
 ## catkin specific configuration ##
@@ -116,7 +117,7 @@ generate_messages(
 catkin_package(
 #  INCLUDE_DIRS include
 #  LIBRARIES spot
- CATKIN_DEPENDS rospy std_msgs sensor_msgs geometry_msgs cv_bridge nav_msgs vision_msgs message_runtime tf2_ros
+ CATKIN_DEPENDS rospy std_msgs sensor_msgs geometry_msgs cv_bridge nav_msgs vision_msgs message_runtime tf2_ros dynamic_reconfigure
 #  DEPENDS system_lib
 )
 
@@ -189,6 +190,11 @@ file(TO_CMAKE_PATH ${PYTHON_PATH} PYTHON_PATH)
 install(DIRECTORY src/spot/src/spot/
   DESTINATION ${CATKIN_PACKAGE_PYTHON_DESTINATION}
   FILES_MATCHING PATTERN "*.py"
+)
+
+# Detector framework configuration (found via rospkg in install space)
+install(FILES config/detectors.yaml
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/config
 )
 
 ## Mark executable scripts (Python etc.) for installation

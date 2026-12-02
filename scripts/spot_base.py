@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 import rospy
-import rospkg
 from sensor_msgs.msg import Image
-from vision_msgs.msg import Detection2DArray, Detection2D, ObjectHypothesisWithPose
 from cv_bridge import CvBridge, CvBridgeError
-from spot.msg import SemanticLabel
-from geometry_msgs.msg import PoseStamped, Twist
-from std_msgs.msg import String
+from geometry_msgs.msg import PoseStamped, Twist, TransformStamped
+from std_msgs.msg import String, Bool
+from nav_msgs.msg import Odometry
+from std_srvs.srv import Trigger, TriggerResponse
+import tf2_ros
 import spot.spot_spot as spot
-import spot.spot_move as spot_move
 import spot.spot_webrtc as spot_webrtc
 
 import cv2
@@ -16,206 +15,22 @@ import time
 import math
 import threading
 import traceback
-import time
-import bosdyn.client
-import bosdyn.client.lease
-import bosdyn.client.util
 import bosdyn.geometry
-import multiprocessing as mp
-import bosdyn.client.math_helpers as math_helpers
-from nav_msgs.msg import Path
-from std_msgs.msg import Bool
-from geometry_msgs.msg import PoseStamped, TransformStamped
-from nav_msgs.msg import Odometry
-from std_srvs.srv import Trigger, TriggerResponse
-from bosdyn.client.graph_nav import GraphNavClient
 from bosdyn.client.math_helpers import Quat, SE3Pose
-from bosdyn.client.frame_helpers import get_vision_tform_body
-from bosdyn.client.robot_state import RobotStateClient
-from bosdyn.client.frame_helpers import ODOM_FRAME_NAME, VISION_FRAME_NAME, BODY_FRAME_NAME, get_se2_a_tform_b
-from bosdyn.client.robot_command import RobotCommandBuilder, RobotCommandClient, blocking_stand, blocking_sit, blocking_selfright
+from bosdyn.client.frame_helpers import get_vision_tform_body, VISION_FRAME_NAME
+from bosdyn.client.robot_command import RobotCommandBuilder
 from bosdyn.api.basic_command_pb2 import RobotCommandFeedbackStatus
 from bosdyn.api.geometry_pb2 import SE2Velocity, SE2VelocityLimit, Vec2
 from bosdyn.api.spot import robot_command_pb2 as spot_command_pb2
 from scipy.spatial.transform import Rotation as R
-import numpy as np
-import torch
-import os
-import random
-import threading
-# yolo v8
-import PIL.Image
-import cv2
-import PIL
-import torch 
-import numpy as np
 
-from ultralytics import YOLO
-import rospy
-
-from sensor_msgs.msg import Image
-from cv_bridge import CvBridge, CvBridgeError
-from vision_msgs.msg import Detection2DArray, Detection2D, BoundingBox2D, ObjectHypothesisWithPose
-import tf2_ros
-
-# Import the YOLOv7+SAM2 immediate detector by absolute path so the catkin
-# devel-space wrapper scripts can never shadow it
-import os
-import importlib.util
-spec = importlib.util.spec_from_file_location("yolov7_sam2_node", os.path.join(os.path.dirname(os.path.abspath(__file__)), "yolov7_sam2_node.py"))
-yolov7_sam2_node = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(yolov7_sam2_node)
-YOLOv7 = yolov7_sam2_node.YOLOv7SAM2ImmediateDetector
-
-class yolo_seg:
-    def __init__(self):
-        # self.w_org = 1280
-        # self.h_org = 720
-        self.w_org = None
-        self.h_org = None
-        ## new - add the GPU as the device
-        self.device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
-        print(f"Yolo device: {self.device}")
-        self.model = YOLO("/root/spot_ws/src/spot/models/yolov8m-seg.pt")
-        self.model.to(self.device)
-        print(f"model is on device: {self.model.device}")
-        self.last_time = None
-        ## new
-        self.img_resized = None
-        self.bridge = CvBridge()
-        self.img_sub = rospy.Subscriber('/spot_image', Image, self.image_callback)
-        # self.img_sub = rospy.Subscriber('/rgb_spot', Image, self.image_callback)            # 0825 insta360 psudeo
-        self.yolo_vis_pub = rospy.Publisher('/yolo/visualization', Image, queue_size=10)
-        self.yolo_mask_pub = rospy.Publisher('/yolo/mask', Image, queue_size=10)
-        self.yolo_detect_pub = rospy.Publisher('/yolo/detection', Detection2DArray, queue_size=10)        
-        self.img_data = None
-        # self.obj_label_of_interest = [56, 57, 60, 62]
-
-    def plot(self, results):
-        for i, r in enumerate(results):
-            # Plot results image
-            im_bgr = r.plot()  # BGR-order numpy array
-            im_rgb = PIL.Image.fromarray(im_bgr[..., ::-1])  # RGB-order PIL image  
-
-            # Show results to screen (in supported environments)
-            r.show()
-
-# For check repeated path_msg
-
-            # Save results to disk
-            r.save(filename=f"results{i}.jpg")
-
-    def publish_results(self, results):
-        if (self.w_org is None) or (self.h_org is None):
-            # If the original image size is not set, skip publishing
-            rospy.logwarn("Original image size not set, skipping YOLOv8 results publishing.")
-            return
-        # Use real-time timestamp to avoid collisions with YOLOv7+SAM2
-        inference_completion_time = rospy.Time.now()
-        detection_array = Detection2DArray()
-        detection_array.header.stamp = inference_completion_time
-        # Set frame_id based on detection mode for collision avoidance
-        detection_array.header.frame_id = "yolov8_detections"
-        
-        for i, r in enumerate(results): # i always 0
-            # publish visualizaiton image
-            im_bgr = r.plot()  # BGR-order numpy array
-            ros_img = self.bridge.cv2_to_imgmsg(im_bgr, encoding="bgr8")
-            self.yolo_vis_pub.publish(ros_img)
-            # publish detection results
-            if r.boxes.cls.shape[0] == 0:
-                # Publish empty detection array with YOLOv8 frame_id
-                self.yolo_detect_pub.publish(detection_array)
-                return
-            
-            # make an empty mask
-            mask_base = np.zeros((self.h_org, self.w_org), dtype=np.uint8)
-            for j in range(r.boxes.cls.shape[0]): # number of bounding boxes in current frame
-                # if int(r.boxes.cls[j]) not in self.obj_label_of_interest:
-                #     continue
-                detection = Detection2D()
-                result = ObjectHypothesisWithPose()
-                result.id = int(r.boxes.cls[j])
-                result.score = float(r.boxes.conf[j])
-                detection.results.append(result)
-                detection.bbox.center.x = r.boxes.xywh[j][0]
-                detection.bbox.center.y = r.boxes.xywh[j][1]
-                detection.bbox.size_x = r.boxes.xywh[j][2]
-                detection.bbox.size_y = r.boxes.xywh[j][3]
-                mask = r.masks.data[j,:,:]
-                mask = mask.cpu().numpy().astype(np.uint8)
-                # any pixel is not 0 in either mask_base or mask, set it to 1. else set it to 0
-                mask = cv2.resize(mask, (self.w_org, self.h_org))
-                # if result.id == 56:
-                mask_base = np.where(mask_base + mask > 0, 1, 0)
-                mask = mask * 255
-                # import pdb; pdb.set_trace()
-                mask = PIL.Image.fromarray(mask)
-                mask = self.bridge.cv2_to_imgmsg(np.array(mask), encoding="mono8")
-                detection.source_img = mask
-                detection_array.detections.append(detection)
-            
-            mask_base = (mask_base * 255).astype(np.uint8)
-            mask_base = PIL.Image.fromarray(mask_base)
-            mask_base_msg = self.bridge.cv2_to_imgmsg(np.array(mask_base), encoding="mono8")
-            self.yolo_mask_pub.publish(mask_base_msg)
-            
-            # Publish to shared /yolo/detection topic
-            self.yolo_detect_pub.publish(detection_array)
-        
- 
-
-    def image_callback(self, data):
-        print("enter image callback")
-        try:
-            cv_img = self.bridge.imgmsg_to_cv2(data, "bgr8")
-
-            self.img_data = data
-        except CvBridgeError as e:
-            print(e)
-        self.h_org = cv_img.shape[0]
-        self.w_org = cv_img.shape[1]
-        start_time = time.time()
-        results = self.model.predict(source=cv_img, save=False, save_txt=False, stream=True, verbose=False)
-        # self.plot(results)
-        print("sub img")
-        self.publish_results(results)
-
-    # make bounding box and semantic mask msg from yolo results->Detection2DArray
-    def make_msg(self, results):
-        print("make_msg")
-        detection_array = Detection2DArray()
-        for i, r in enumerate(results):
-            print("get r")
-            detection = Detection2D()
-            detection.header.stamp = self.img_data.header.stamp
-            detection.header.frame_id = "yolo_result"
-            for j in range(r.boxes.cls.shape[0]): # number of bounding boxes in current frame
-                box = BoundingBox2D()
-                box.results[0].id = r.boxes.cls[j]
-                box.results[0].score = r.boxes.conf[j]
-                box.center.x = r.boxes.xywh[j][0]
-                box.center.y = r.boxes.xywh[j][1]
-                box.size_x = r.boxes.xywh[j][2]
-                box.size_y = r.boxes.xywh[j][3]
-                detection.results.append(box)
-            detection_array.detections.append(detection)
-        return detection_array
+# Pluggable detector framework (src/spot/detection). Backends (YOLOv8,
+# YOLOv7+SAM2) and their weights can be switched at runtime.
+from spot.detection.detection_manager import DetectorManager
 
 
-
-robot = None
-robot_state_client = None
-robot_command_client = None
-
-# For check repeated path_msg
-hist_path = None
-
-p = None
 webrtc_thread = None
 shutdown_flag = None
-reached_goal = None
-goal_mode = ["subscribe", "click"]
 
 class spotMoveBase:
     def __init__(self):
@@ -241,14 +56,6 @@ class spotMoveBase:
 
         # goal mode flag
         self.goal_mode = "subscribe"
-
-        # detection model: "yolov8" (YOLOv8-seg only), "yolov7-sam2"
-        # (YOLOv7+SAM2 only), or "v7+v8" (both simultaneously).
-        # Switch at launch time: rosrun spot spot_base.py _detection_model:=yolov8
-        self.detection_model = rospy.get_param("~detection_model", "yolov7-sam2")
-        if self.detection_model not in ("yolov8", "yolov7-sam2", "v7+v8"):
-            rospy.logwarn(f"Unknown detection_model '{self.detection_model}', falling back to yolov7-sam2")
-            self.detection_model = "yolov7-sam2"
 
         # ROS
         self.tf_broadcaster = tf2_ros.TransformBroadcaster()
@@ -308,24 +115,13 @@ class spotMoveBase:
         rospy.Timer(rospy.Duration(0.05),
                     lambda ev: self._guarded("move_status_check_timer_callback", self.move_status_check_timer_callback, ev))
 
-        # Initialize detectors with detection_model parameter for topic routing
-        if self.detection_model == "yolov8":
-            self.yolo = yolo_seg()
-            rospy.loginfo("Initialized YOLOv8 detector only")
-        elif self.detection_model == "yolov7-sam2":
-            # SAM2 instance. Forward the dual-fisheye config explicitly so it can be set on spot_base
-            # (rosrun spot spot_base.py _detection_model:=yolov7-sam2 _dual_fisheye:=true _fisheye_width:=1440).
-            _dual = rospy.get_param("~dual_fisheye", False)
-            _wf = int(rospy.get_param("~fisheye_width", 1440))
-            self.yolov7_sam2_detector = YOLOv7(detection_model=self.detection_model, dual_fisheye=_dual, fisheye_width=_wf)
-            rospy.loginfo("Initialized YOLOv7+SAM2 detector (dual_fisheye=%s, Wf=%d); visualization on /yolov7_sam2/visualization" % (_dual, _wf))
-        elif self.detection_model == "v7+v8":
-            # Initialize both detectors for parallel operation with shared topic routing
-            _dual = rospy.get_param("~dual_fisheye", False)
-            _wf = int(rospy.get_param("~fisheye_width", 1440))
-            self.yolo = yolo_seg()
-            self.yolov7_sam2_detector = YOLOv7(detection_model=self.detection_model, dual_fisheye=_dual, fisheye_width=_wf)
-            rospy.loginfo("Both detectors will publish to /yolo/detection for unified detection stream (yolov7-sam2 dual_fisheye=%s)" % _dual)
+        # Detection: subscribes /spot_image, publishes /yolo/{detection,mask,visualization}.
+        # detection_model: "yolov8", "yolov7-sam2" (default) or "v7+v8" (both).
+        #   launch time: rosrun spot spot_base.py _detection_model:=yolov8 _conf_threshold:=0.4
+        #   runtime:     rosrun rqt_reconfigure rqt_reconfigure   (or dynparam set)
+        # Switching model/weights loads in the background; on failure the old
+        # model keeps running. A load failure never stops spot_base.
+        self.detector = DetectorManager(image_topic='/spot_image', topic_prefix='/yolo')
 
         self.bridge = CvBridge()
         # spot.set_screen('pano_full')
@@ -387,7 +183,6 @@ class spotMoveBase:
             if not webrtc_thread.is_alive():
                 break
             elif spot_webrtc.frameCount == 0:
-                tm1 = time.time()
                 # print("-------------------------- frame count = 0 ----------------------")
                 if spot_webrtc.frameR is None:
                     # print("-------------------- NO FRAME RECEIVED FROM QUEUE --------------------")
@@ -408,13 +203,11 @@ class spotMoveBase:
             # Resize image resolution to original size
             # self.img = cv2.resize(self.img, (1280, 720))
             self.publish_image_to_ros(self.img)
-            self.img_yolo = spot_webrtc.rgbImage.copy()
             # convert img_yolo to torch and move to cuda
             # self.img_yolo = cv2.cvtColor(self.img_yolo, cv2.COLOR_RGB2BGR)
             # self.img_yolo = torch.from_numpy(self.img_yolo).unsqueeze(0).float().to('cuda')
 
     def odom_pub_timer_callback(self, event):
-        start_time = rospy.Time.now()
         pose_msg = PoseStamped()
         pose_msg.header.stamp = rospy.Time.now()
         pose_msg.header.frame_id = "map"
@@ -647,7 +440,7 @@ class spotMoveBase:
 
         self.goal = [msg.pose.position.x, msg.pose.position.y, 0]
         [dx, dy, dyaw] = self.goal
-        current_heading, current_x, current_y, self.heading = self.get_desired_heading(dx, dy)
+        current_heading, current_x, current_y, self.heading, turn = self.get_desired_heading(dx, dy)
 
         if math.sqrt((current_x - self.goal[0])**2 + (current_y - self.goal[1])**2) < self.reach_tolerance:
             rospy.loginfo("goal is too close to current position, skip move command")
@@ -656,7 +449,7 @@ class spotMoveBase:
         rospy.loginfo(f"waypoint ({mode}): x: {self.goal[0]}, y: {self.goal[1]}")
 
         dyaw = self.heading
-        if abs(current_heading - self.heading) < self.thresh_rotate_angle_diff:
+        if turn == 0.0:
             if self.rotate_flag or self.rotate_cmd_id is not None:
                 # (09/07) a rotation from an EARLIER goal is superseded by this goal
                 rospy.logwarn("new goal is already aligned: clearing stale rotate state (cmd %s)", self.rotate_cmd_id)
@@ -666,14 +459,14 @@ class spotMoveBase:
             self.send_move_command()
         else:
             if mode == "click":
-                rospy.loginfo("yaw angle difference > 0.2, rotate before move.")
+                rospy.loginfo("yaw angle difference > pi/8, rotate before move.")
             self.rotate_flag = True
             vx, vy, vyaw = self._map_to_vision_se2(current_x, current_y, dyaw)
             rotate_cmd = RobotCommandBuilder.synchro_se2_trajectory_point_command(
                 goal_x=vx, goal_y=vy, goal_heading=vyaw,
                 frame_name=frame_name, params=self.mobility_params)
 
-            rotate_end_time = 1.5 * (abs(current_heading - self.heading) / self.v_ang)
+            rotate_end_time = 1.5 * (abs(turn) / self.v_ang)
             rotate_end_time = min(10.0, rotate_end_time)
             self.rotate_cmd_id = spot.robot_command_client.robot_command(
                 lease=None, command=rotate_cmd,
@@ -682,8 +475,6 @@ class spotMoveBase:
             rospy.loginfo(f"rotation command request sent: {dyaw}")
 
     def send_move_command(self):
-        global robot_command_client 
-        global robot_state_client
         frame_name = VISION_FRAME_NAME
         [dx, dy, dyaw] = self.goal
         dyaw = self.heading
@@ -730,7 +521,6 @@ class spotMoveBase:
                     rospy.logwarn(f"Failed to preempt trajectory on teleop engage: {exc}")
             self.cmd_id = None
             self.rotate_cmd_id = None
-            self.rotate_flapending_msgg = False
             self.goal = None
             self.rotate_flag = False
 
@@ -883,24 +673,23 @@ class spotMoveBase:
 
         x = dx - current_x
         y = dy - current_y
-        goal_yaw = math.atan2(y, x)
-        # print(f"current yaw: {current_yaw}, goal yaw: {goal_yaw}")
+        # transform target into body frame (yaw only): bx>0 front / bx<0 behind, by>0 left / by<0 right
+        bx = math.cos(current_yaw) * x + math.sin(current_yaw) * y
+        by = -math.sin(current_yaw) * x + math.cos(current_yaw) * y
+        turn = math.atan2(by, bx)       # target angle relative to body heading, in (-pi, pi]
 
-        diff = abs(goal_yaw - current_yaw)
-        if diff > math.pi:
-            diff = 2*math.pi - diff
-        # print(f"diff: {diff}")
-        if math.pi/8 < diff < 3*math.pi/4:
-            dyaw = goal_yaw
-        else:
-            dyaw = current_yaw
-        # print(f"desired heading: {dyaw}")
-        return current_yaw, current_x, current_y, dyaw
+        # decide turning angle and turning direction (pos=left, neg=right)
+        if abs(turn) > math.pi / 2:     # target x<0 → butt aim for target, move backward
+            turn -= math.copysign(math.pi, turn)
+        if abs(turn) <= math.pi / 8:    # small difference → no in-place rotation
+            turn = 0.0
+
+        # convert back to map frame heading, wrapped to (-pi, pi]
+        desired_yaw = math.atan2(math.sin(current_yaw + turn), math.cos(current_yaw + turn))
+        return current_yaw, current_x, current_y, desired_yaw, turn
 
     def get_location(self):
         """Robot pose in the ROS map frame = (reset re-base) * vision_tform_body."""
-        global robot_state_client
-
         curr_transforms = spot.robot_state_client.get_robot_state().kinematic_state.transforms_snapshot
         vision_tform_body = get_vision_tform_body(curr_transforms)
         with self.odom_reset_lock:
@@ -955,37 +744,6 @@ class spotMoveBase:
             rospy.logerr("Odometry reset failed: %s", ex)
             return TriggerResponse(success=False, message=str(ex))
 
-    def action(self):
-        spot.stand()
-        time.sleep(1.0)
-        spot.sit()
-
-    def endSpot(self):
-        global p
-        global webrtc_thread
-        if webrtc_thread is not None:
-            # stop webrtc capture thread        
-            shutdown_flag.set()
-            try:
-                webrtc_thread.join()
-            #print('Successfully saved webrtc images to local directory.')
-            except KeyboardInterrupt:
-                shutdown_flag.set()
-                webrtc_thread.join(timeout=3.0)
-
-        time.sleep(1.0)      
-        spot.sit()
-        rospy.loginfo("end spot")
-
-
-    def move(self):
-        try:
-            return self.global_move()
-        except Exception as exc:  # pylint: disable=broad-except
-            logger = bosdyn.client.util.get_logger()
-            logger.error("Spot move exception: %r", exc)
-            return False
-
     def publish_image_to_ros(self,cv_img):
         try:
             ros_img = self.bridge.cv2_to_imgmsg(cv_img, encoding="bgr8")
@@ -996,56 +754,6 @@ class spotMoveBase:
             self.img_pub.publish(ros_img)
         except CvBridgeError as e:
             print(e)
-
-    def publish_yolo_img_to_ros(self,cv_img):
-        try:
-            ros_img = self.bridge.cv2_to_imgmsg(cv_img, encoding="bgr8")
-            self.yolo_img_pub.publish(ros_img)
-        except CvBridgeError as e:
-            print(e)
-
-    def publish_bbox(self, box, cat, conf):
-        bbox_msg = Detection2DArray()
-        bbox_msg.detections = []
-
-        for i in range(len(box)):
-            bbox = Detection2D()
-
-            bbox.bbox.center.x = (int(box[i][0]) + int(box[i][2])) / 2
-            bbox.bbox.center.y = (int(box[i][1]) + int(box[i][3])) / 2
-            bbox.bbox.size_x = abs(int(box[i][2]) - int(box[i][0]))
-            bbox.bbox.size_y = abs(int(box[i][3]) - int(box[i][1]))
-
-            hypothesis = ObjectHypothesisWithPose()
-            hypothesis.id = int(cat[i])
-            hypothesis.score = conf[i]
-            bbox.results.append(hypothesis)
-            
-            bbox_msg.detections.append(bbox)
-            bbox_msg.header.stamp = rospy.Time.now()
-            bbox_msg.header.frame_id = 'yolo_bbox'
-
-        self.bbox_pub.publish(bbox_msg)
-
-    def publish_sem_label(self, model, cat):
-        labels_msg = SemanticLabel()
-        labels_msg.ids = []
-        labels_msg.labels = []
-
-        for i in range(len(cat)):
-            cat_id = int(cat[i])
-            label = model.names[int(cat[i])]
-
-            labels_msg.ids.append(cat_id)
-            labels_msg.labels.append(label)
-
-        self.label_pub.publish(labels_msg)
-
-    def goal_reached_callback(self, status):
-        pass
-
-    def path_callback(self, path_msg):
-        self.move()
 
 if __name__ == '__main__':
     while True:

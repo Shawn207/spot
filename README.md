@@ -10,6 +10,7 @@ ROS Noetic driver and control stack for the Boston Dynamics Spot robot.
 - [Control Modes and Priority](#control-modes-and-priority)
 - [Running Nodes](#running-nodes)
 - [Keyboard Teleop Controls](#keyboard-teleop-controls)
+- [Object Detection](#object-detection)
 - [Published / Subscribed Topics](#published--subscribed-topics)
 
 ---
@@ -138,6 +139,77 @@ Default speed: **0.3 m/s linear**, **0.2 rad/s angular**. Range: 0.1 – 1.5 m/s
 
 ---
 
+## Object Detection
+
+Detection runs inside `spot_base.py` through a pluggable framework in
+`src/spot/detection/`. The backend and its weights can be switched **at runtime**
+without restarting `spot_base.py`.
+
+| `detection_model` | What runs |
+|-------------------|-----------|
+| `yolov7-sam2` (default) | YOLOv7 boxes + SAM2 tiny masks — weights `models/best.7.10.pt` |
+| `yolov8` | YOLOv8-seg — weights `models/yolov8m-seg.pt` |
+| `v7+v8` | both; each publishes its own `Detection2DArray` on the same topic |
+
+Weights are not in the repo: put them in `models/` (or point the weights
+parameters at another path). Missing weights are reported and the rest of
+`spot_base.py` keeps running; nothing is downloaded unless
+`_allow_weight_download:=true` is given.
+
+```bash
+# choose at launch time (same as before)
+rosrun spot spot_base.py _detection_model:=yolov8 _conf_threshold:=0.4
+
+# change while running (GUI, or command line)
+rosrun rqt_reconfigure rqt_reconfigure
+rosrun dynamic_reconfigure dynparam set /<spot_base node> detection_model yolov8
+rosrun dynamic_reconfigure dynparam set /<spot_base node> yolov7_weights /root/spot_ws/src/spot/models/other.pt
+
+# detector without Spot (feed /spot_image from img_pub.py or a bag)
+rosrun spot yolov7_sam2_node.py _detection_model:=yolov8
+```
+
+**Runtime parameters** (`cfg/Detector.cfg`): `detection_model`, `yolov8_weights`,
+`yolov7_weights` (empty = default path), `conf_threshold` (applied instantly),
+`publish_visualization`.
+Switching model/weights loads the new model in a background thread while the old
+one keeps publishing; it is swapped in only after loading succeeded. On failure
+the old model keeps running and the parameters are reverted. A switch requested
+while another one is still loading is rejected (try again when it finishes).
+
+**Launch-time parameters**: `~detector_device` (default `cuda:0` if available),
+`~allow_weight_download` (false), and overrides of any yaml `options`
+(`~sam2_checkpoint`, `~sam2_config`, `~sam2_bf16`; bf16 is off by default
+because the old node effectively ran SAM2 in fp32).
+
+**Configuration file** `config/detectors.yaml`: backend table
+(`name -> python.module:Class`), each backend's default `weights` path
+(relative paths are relative to `config/`, so `../models/best.7.10.pt` is
+`<package>/models/best.7.10.pt`) and load `options` (e.g. the SAM2
+checkpoint), the `detection_model` modes (which backends each one runs) and
+the default model. Weights priority: runtime weights parameter (rqt / dynparam
+/ rosparam) > yaml `weights` > backend built-in default. A rosparam with the
+same name as a yaml option overrides it (e.g. `_sam2_bf16:=true`). The
+rqt_reconfigure dropdown and weights fields are generated from it at build
+time, so after editing it run `touch src/spot/cfg/Detector.cfg && catkin_make`.
+Use another file with `export SPOT_DETECTOR_CONFIG=/path/to/file.yaml`.
+
+**Adding a backend**: subclass `spot.detection.DetectorBackend` (`load`, `infer`,
+`unload`), add it under `backends:` in `config/detectors.yaml`, add a mode that
+uses it under `modes:`, then rebuild.
+
+**Tests** (inside the container, after `catkin_make`):
+```bash
+source /root/spot_ws/devel/setup.bash && cd /
+python3 /root/spot_ws/src/spot/test/test_detection_interface.py   # no GPU/weights needed
+python3 /root/spot_ws/src/spot/test/test_backends.py              # compares to test/baseline/ when weights exist
+python3 /root/spot_ws/src/spot/test/record_baseline.py --model yolov8   # record reference output
+export ROS_MASTER_URI=http://localhost:11391 && (roscore -p 11391 &) && sleep 3
+python3 /root/spot_ws/src/spot/test/test_manager_ros.py           # runtime switching over ROS
+```
+
+---
+
 ## Published / Subscribed Topics
 
 ### spot_base.py
@@ -157,6 +229,10 @@ Default speed: **0.3 m/s linear**, **0.2 rad/s angular**. Range: 0.1 – 1.5 m/s
 | Pub | `/spot/pose` | `PoseStamped` | Robot pose at 33 Hz |
 | Pub | `/spot_image` | `Image` | Camera feed at 10 Hz |
 | Pub | `/spot/teleop_feedback` | `String` | Feedback messages to teleop node |
+| Sub | `/spot_image` | `Image` | Input of the detector |
+| Pub | `/yolo/detection` | `Detection2DArray` | One per backend per image; `header.frame_id` = `yolov8_detections` / `yolov7_sam2_detections`, `header.stamp` = image stamp; per-object mask in `source_img` |
+| Pub | `/yolo/mask` | `Image` (mono8) | Union of all object masks |
+| Pub | `/yolo/visualization` | `Image` (bgr8) | Annotated image (built only when subscribed) |
 
 **Odometry reset.** The Spot API has no RPC to reset its odom/vision frames (their origin is fixed at
 robot boot), so `spot_base.py` re-bases the vision frame in software: after a reset, `/spot/odom`,

@@ -9,7 +9,7 @@ import os
 # Fetch values from package.xml
 setup_args = generate_distutils_setup(
     # packages=find_packages(where='src'),
-    packages = ['spot'],
+    packages = ['spot', 'spot.detection'],
     package_dir={'': 'src'},
 )
 # print("Packages found:", setup_args['packages'])
