@@ -68,6 +68,7 @@ class InterfaceTest(unittest.TestCase):
         cfg = load_config()  # the repo's config/detectors.yaml
         self.assertTrue(cfg["path"].endswith(os.path.join("config", "detectors.yaml")))
         self.assertEqual(cfg["default_model"], "yolov7-sam2")
+        self.assertEqual(cfg["image_topic"], "/camera_insta")
         self.assertEqual(cfg["modes"]["v7+v8"], ["yolov8", "yolov7-sam2"])
         self.assertEqual(cfg["weights_param"], {"yolov8": "yolov8_weights",
                                                 "yolov7-sam2": "yolov7_weights"})
@@ -100,6 +101,13 @@ class InterfaceTest(unittest.TestCase):
         self.assertEqual(cfg["weights"]["c"], os.path.join(os.path.expanduser("~"), "c.pt"))
         self.assertEqual(cfg["weights"]["d"], "/env/d.pt")
         self.assertEqual(cfg["options"]["c"], {"k": 1})
+
+    def test_inference_size(self):
+        from spot.detection.detection_base import inference_size
+        self.assertEqual(inference_size((1440, 1440, 3), 640), 640)    # one fisheye
+        self.assertEqual(inference_size((1440, 2880, 3), 640), 1280)   # /camera_insta front|back
+        self.assertEqual(inference_size((720, 1280, 3), 640), 640)     # 16:9 /spot_image
+        self.assertEqual(inference_size((1440, 2880, 3), 1280), 2560)
 
     def test_config_validation(self):
         import tempfile

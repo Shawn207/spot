@@ -35,7 +35,7 @@ class DetectorConfigError(ValueError):
 
 
 def load_config(path: Optional[str] = None) -> dict:
-    """Returns {"path", "default_model", "backends": {name: class},
+    """Returns {"path", "default_model", "image_topic", "backends": {name: class},
     "weights": {name: absolute path}, "options": {name: {kwarg: value}},
     "weights_param": {name: field}, "modes": {mode: [backend, ...]}}."""
     path = path or default_config_path()
@@ -100,7 +100,8 @@ def load_config(path: Optional[str] = None) -> dict:
     if default_model not in modes:
         fail(f"default_model {default_model!r} is not one of the modes {sorted(modes)}")
 
-    return {"path": path, "default_model": default_model, "backends": backends,
+    return {"path": path, "default_model": default_model,
+            "image_topic": str(raw.get("image_topic", "/camera_insta")), "backends": backends,
             "weights": weights, "options": options,
             "weights_param": weights_param, "modes": modes}
 

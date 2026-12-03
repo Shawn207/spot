@@ -5,7 +5,8 @@ from typing import List, Optional
 
 import numpy as np
 
-from spot.detection.detection_base import Detection, DetectorBackend, MODELS_DIR, check_weights_file
+from spot.detection.detection_base import (Detection, DetectorBackend, MODELS_DIR, check_weights_file,
+                                           inference_size)
 
 
 class YOLOv8Backend(DetectorBackend):
@@ -15,6 +16,7 @@ class YOLOv8Backend(DetectorBackend):
     def __init__(self) -> None:
         super().__init__()
         self.model = None
+        self.imgsz = 640  # inference size for one view, see inference_size()
 
     def load(self, weights: Optional[str] = None, device: Optional[str] = None,
              allow_download: bool = False, **opts) -> None:
@@ -28,6 +30,10 @@ class YOLOv8Backend(DetectorBackend):
         model = YOLO(path)
         model.to(dev)
         self.model = model
+        # the size the weights were trained with (ultralytics' default, e.g. 1280
+        # for techspark_seg_v2), else 640
+        trained = getattr(model, "overrides", {}).get("imgsz")
+        self.imgsz = trained if isinstance(trained, int) else 640
         self.class_names = {int(k): str(v) for k, v in model.names.items()}
         self.weights, self.device, self.loaded = path, dev, True
 
@@ -36,6 +42,7 @@ class YOLOv8Backend(DetectorBackend):
         # old code resized the letterboxed (padded) mask straight to the image
         # size, which shifted masks vertically for 16:9 images.
         r = self.model.predict(source=bgr, conf=conf_threshold, retina_masks=True,
+                               imgsz=inference_size(bgr.shape, self.imgsz),
                                save=False, verbose=False)[0]
         if r.boxes is None or len(r.boxes) == 0:
             return []

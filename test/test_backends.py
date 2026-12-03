@@ -112,8 +112,9 @@ class _FakeYOLOv7:
     def to(self, device):
         return self
 
-    def __call__(self, img):
+    def __call__(self, img, size=640):   # autoShape.forward(imgs, size=640, ...)
         self.calls += 1
+        self.last_size = size
         pred = torch.tensor([[50., 400., 250., 900., 0.88, 0.],    # x1 y1 x2 y2 conf cls
                              [20., 230., 800., 750., 0.30, 1.]])
         pred = pred[pred[:, 4] >= self.conf]
@@ -152,8 +153,14 @@ class YOLOv7SAM2BackendTest(unittest.TestCase):
         self.assertEqual(b.class_names, {0: "person", 1: "bus"})
 
         dets = b.infer(img, conf_threshold=0.25)
+        self.assertEqual(fake.last_size, 640)       # one view -> default size
         self.assertEqual([d.class_id for d in dets], [0, 1])
         self.assertEqual(dets[0].class_name, "person")
+        # two views side by side (like /camera_insta) -> twice the inference size
+        side = min(img.shape[:2])
+        sq = img[:side, :side]
+        b.infer(np.hstack((sq, sq)), conf_threshold=0.25)
+        self.assertEqual(fake.last_size, 1280)
         _check_dets(self, dets, img)
         for d in dets:
             self.assertIsNotNone(d.mask)

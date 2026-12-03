@@ -10,6 +10,13 @@ import base64
 import requests
 from aiortc import MediaStreamTrack, RTCPeerConnection, RTCSessionDescription
 from aiortc.contrib.media import MediaBlackhole
+import aiortc.rtcrtpreceiver as _rtcrtpreceiver
+
+# Spot CAM keyframes are ~150 RTP packets (10 Mbit/s stream), aiortc's video jitter
+# buffer holds only 128: every keyframe was dropped and no frame ever decoded.
+_JitterBuffer = _rtcrtpreceiver.JitterBuffer
+_rtcrtpreceiver.JitterBuffer = lambda capacity, **kw: _JitterBuffer(
+    capacity=1024 if kw.get("is_video") else capacity, **kw)
 
 DEFAULT_WEB_REQUEST_TIMEOUT = 10.0
 

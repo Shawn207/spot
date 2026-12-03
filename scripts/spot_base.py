@@ -22,11 +22,9 @@ from bosdyn.client.robot_command import RobotCommandBuilder
 from bosdyn.api.basic_command_pb2 import RobotCommandFeedbackStatus
 from bosdyn.api.geometry_pb2 import SE2Velocity, SE2VelocityLimit, Vec2
 from bosdyn.api.spot import robot_command_pb2 as spot_command_pb2
-from scipy.spatial.transform import Rotation as R
+from bosdyn.client.exceptions import ServiceUnavailableError
 
-# Pluggable detector framework (src/spot/detection). Backends (YOLOv8,
-# YOLOv7+SAM2) and their weights can be switched at runtime.
-from spot.detection.detection_manager import DetectorManager
+from scipy.spatial.transform import Rotation as R
 
 
 webrtc_thread = None
@@ -115,13 +113,7 @@ class spotMoveBase:
         rospy.Timer(rospy.Duration(0.05),
                     lambda ev: self._guarded("move_status_check_timer_callback", self.move_status_check_timer_callback, ev))
 
-        # Detection: subscribes /spot_image, publishes /yolo/{detection,mask,visualization}.
-        # detection_model: "yolov8", "yolov7-sam2" (default) or "v7+v8" (both).
-        #   launch time: rosrun spot spot_base.py _detection_model:=yolov8 _conf_threshold:=0.4
-        #   runtime:     rosrun rqt_reconfigure rqt_reconfigure   (or dynparam set)
-        # Switching model/weights loads in the background; on failure the old
-        # model keeps running. A load failure never stops spot_base.
-        self.detector = DetectorManager(image_topic='/spot_image', topic_prefix='/yolo')
+        # Detection is its own node now: rosrun spot yolo_detector.py
 
         self.bridge = CvBridge()
         # spot.set_screen('pano_full')
@@ -143,7 +135,10 @@ class spotMoveBase:
         spot_webrtc.frameR = None
         # spot.set_screen('mech_full')  # PTZ camera
         #spot.set_screen('digi_full')
-        spot.set_screen('pano_full')
+        try:
+            spot.set_screen('pano_full')
+        except ServiceUnavailableError:
+            rospy.logwarn("Spot CAM compositor service unavailable. Skipping screen setup.")
         current_screen = spot.get_screen()
         rospy.loginfo(f"Current screen mode: {current_screen}")
         # try:

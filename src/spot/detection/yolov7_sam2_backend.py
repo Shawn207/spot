@@ -8,7 +8,8 @@ from typing import List, Optional
 import cv2
 import numpy as np
 
-from spot.detection.detection_base import Detection, DetectorBackend, MODELS_DIR, check_weights_file
+from spot.detection.detection_base import (Detection, DetectorBackend, MODELS_DIR, check_weights_file,
+                                           inference_size)
 
 SAM2_DEFAULT_CONFIG = "configs/sam2.1/sam2.1_hiera_t.yaml"
 
@@ -78,7 +79,8 @@ class YOLOv7SAM2Backend(DetectorBackend):
 
         self.model.conf = float(conf_threshold)  # autoShape NMS threshold (default 0.25)
         # BGR array passed as-is, exactly like the old node (keeps its accuracy).
-        p = self.model(bgr).pred[0]
+        # size: 640 for one view, N*640 for N views side by side (/camera_insta: 1280)
+        p = self.model(bgr, size=inference_size(bgr.shape)).pred[0]
         if len(p) == 0:
             return []
         p = p.detach().cpu()

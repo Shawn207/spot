@@ -90,8 +90,11 @@ Three control modes are supported. **Priority is fixed** — higher modes overri
 # Terminal 1 — E-Stop (always first)
 cd ~/spot_ws/src/spot/src/spot && python estop_nogui.py
 
-# Terminal 2 — Main driver (odometry, waypoint control, YOLO detection)
+# Terminal 2 — Main driver (odometry, waypoint control)
 rosrun spot spot_base.py
+
+# Detector (own node, see "Object Detection")
+rosrun spot yolo_detector.py
 
 # Terminal 3 — Camera image publisher
 rosrun spot img_pub.py
@@ -141,9 +144,9 @@ Default speed: **0.3 m/s linear**, **0.2 rad/s angular**. Range: 0.1 – 1.5 m/s
 
 ## Object Detection
 
-Detection runs inside `spot_base.py` through a pluggable framework in
-`src/spot/detection/`. The backend and its weights can be switched **at runtime**
-without restarting `spot_base.py`.
+Detection is its own node, `yolo_detector.py`, independent of `spot_base.py`.
+It runs a pluggable framework in `src/spot/detection/`; the backend and its
+weights can be switched **at runtime** without restarting the node.
 
 | `detection_model` | What runs |
 |-------------------|-----------|
@@ -152,22 +155,27 @@ without restarting `spot_base.py`.
 | `v7+v8` | both; each publishes its own `Detection2DArray` on the same topic |
 
 Weights are not in the repo: put them in `models/` (or point the weights
-parameters at another path). Missing weights are reported and the rest of
-`spot_base.py` keeps running; nothing is downloaded unless
-`_allow_weight_download:=true` is given.
+parameters at another path). Missing weights are reported and the node keeps
+running; nothing is downloaded unless `_allow_weight_download:=true` is given.
 
 ```bash
-# choose at launch time (same as before)
-rosrun spot spot_base.py _detection_model:=yolov8 _conf_threshold:=0.4
+# start (model: default_model of config/detectors.yaml, or chosen at launch)
+rosrun spot yolo_detector.py
+rosrun spot yolo_detector.py _detection_model:=yolov8 _conf_threshold:=0.4
 
 # change while running (GUI, or command line)
 rosrun rqt_reconfigure rqt_reconfigure
-rosrun dynamic_reconfigure dynparam set /<spot_base node> detection_model yolov8
-rosrun dynamic_reconfigure dynparam set /<spot_base node> yolov7_weights /root/spot_ws/src/spot/models/other.pt
-
-# detector without Spot (feed /spot_image from img_pub.py or a bag)
-rosrun spot yolov7_sam2_node.py _detection_model:=yolov8
+rosrun dynamic_reconfigure dynparam set /<detector node> detection_model yolov8
+rosrun dynamic_reconfigure dynparam set /<detector node> yolov7_weights /root/spot_ws/src/spot/models/other.pt
 ```
+
+**Input image.** The detector subscribes one `sensor_msgs/Image` topic,
+`image_topic` in `config/detectors.yaml`. `/camera_insta` is the insta360 image stitched by
+the camera driver: front fisheye in the left half, back fisheye in the right
+half (2880x1440), both from the same camera frame — detections are in the
+combined-image coordinates `map_manager` expects for `omnidir_dual`. Images
+made of N views side by side are inferred at N x the model's normal size, so
+each view keeps its resolution.
 
 **Runtime parameters** (`cfg/Detector.cfg`): `detection_model`, `yolov8_weights`,
 `yolov7_weights` (empty = default path), `conf_threshold` (applied instantly),
@@ -229,8 +237,13 @@ python3 /root/spot_ws/src/spot/test/test_manager_ros.py           # runtime swit
 | Pub | `/spot/pose` | `PoseStamped` | Robot pose at 33 Hz |
 | Pub | `/spot_image` | `Image` | Camera feed at 10 Hz |
 | Pub | `/spot/teleop_feedback` | `String` | Feedback messages to teleop node |
-| Sub | `/spot_image` | `Image` | Input of the detector |
-| Pub | `/yolo/detection` | `Detection2DArray` | One per backend per image; `header.frame_id` = `yolov8_detections` / `yolov7_sam2_detections`, `header.stamp` = image stamp; per-object mask in `source_img` |
+
+### yolo_detector.py
+
+| Direction | Topic | Type | Description |
+|-----------|-------|------|-------------|
+| Sub | `/camera_insta` | `Image` | Input image (`image_topic` in `config/detectors.yaml`) |
+| Pub | `/yolo/detection` | `Detection2DArray` | One per backend per image; `header.frame_id` = `yolov8_detections` / `yolov7_sam2_detections`, `header.stamp` = arrival time of the image (`_detection_stamp:=image` = the image's own stamp); per-object mask in `source_img` |
 | Pub | `/yolo/mask` | `Image` (mono8) | Union of all object masks |
 | Pub | `/yolo/visualization` | `Image` (bgr8) | Annotated image (built only when subscribed) |
 

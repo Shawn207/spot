@@ -11,6 +11,11 @@
 # detection_model used when none is given (rosparam ~detection_model)
 default_model: yolov7-sam2
 
+# The one image topic the detector subscribes.
+#   /camera_insta  insta360 front|back stitched by the camera driver (2880x1440)
+#   /spot_image    Spot's own camera (spot_base.py)
+image_topic: /camera_insta
+
 # Backend name -> implementation.
 #   class:         "python.module:ClassName" (a spot.detection.DetectorBackend);
 #                  imported only when the backend is first used

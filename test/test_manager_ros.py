@@ -89,7 +89,7 @@ class _FakeYOLOv7:
     def to(self, device):
         return self
 
-    def __call__(self, img):
+    def __call__(self, img, size=640):   # autoShape.forward(imgs, size=640, ...)
         return mock.Mock(pred=[torch.tensor([[50., 400., 250., 900., 0.88, 0.]])])
 
 
@@ -179,7 +179,16 @@ class ManagerRosTest(unittest.TestCase):
         self.assertEqual(active.opts["size"], 1)
         m = self._wait_frame("dummy_a_detections")
         self.assertEqual(len(m.detections), 1)
-        self.assertIn(m.header.stamp, self.sent_stamps, "stamp must be the input image stamp")
+        # default: arrival time, not the image's own stamp
+        self.assertFalse(self.mgr.use_image_stamp)
+        self.assertNotIn(m.header.stamp, self.sent_stamps, "stamp must be the arrival time")
+        age = (rospy.Time.now() - m.header.stamp).to_sec()
+        self.assertTrue(0.0 <= age < 5.0, f"arrival stamp is {age:.2f}s old")
+        self.assertEqual(m.detections[0].header.stamp, m.header.stamp)
+        # ~detection_stamp:=image: the input image's own stamp is passed through
+        self.mgr.use_image_stamp = True
+        self._wait_frame("dummy_a_detections", pred=lambda m: m.header.stamp in self.sent_stamps)
+        self.mgr.use_image_stamp = False
         self.assertEqual(m.detections[0].source_img.encoding, "mono8")
 
         # 2. conf_threshold applies instantly, no reload

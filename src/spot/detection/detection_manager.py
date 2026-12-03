@@ -1,11 +1,16 @@
 """DetectorManager: one image subscriber, one set of output topics, and
 runtime switching of detector backends / weights via dynamic_reconfigure.
 
+Input: ONE sensor_msgs/Image topic, `image_topic` in config/detectors.yaml
+(/camera_insta = insta360 front|back image stitched by the camera driver).
+
 Topics (prefix configurable, default /yolo):
   <prefix>/detection      vision_msgs/Detection2DArray, one per backend per
                           image; header.frame_id = "<backend>_detections"
                           ("yolov8_detections", "yolov7_sam2_detections"),
-                          header.stamp = input image stamp
+                          header.stamp = arrival time of the input image
+                          (rosparam ~detection_stamp:=image: the image's own
+                          stamp; the insta360 stamps can be far off ROS time)
   <prefix>/mask           mono8 union of all masks of the frame
   <prefix>/visualization  annotated BGR image (only built when subscribed)
 
@@ -36,7 +41,7 @@ from spot.detection.detection_config import load_config
 # Backend table, modes and default model come from config/detectors.yaml.
 CONFIG = load_config()
 # backend name -> "module:Class" (replaced by the class after first use, so
-# spot_base does not import torch/ultralytics/SAM2 for a backend it never runs)
+# the node does not import torch/ultralytics/SAM2 for a backend it never runs)
 BACKENDS: Dict[str, Union[str, Type[DetectorBackend]]] = dict(CONFIG["backends"])
 # detection_model value -> backends it runs. A single backend name from
 # BACKENDS is also accepted on its own.
@@ -70,7 +75,7 @@ Spec = Tuple[str, Tuple[Tuple[str, str], ...]]
 
 
 class DetectorManager:
-    def __init__(self, image_topic: str = "/spot_image", topic_prefix: str = "/yolo",
+    def __init__(self, image_topic: Optional[str] = None, topic_prefix: str = "/yolo",
                  param_ns: str = "~", use_reconfigure: bool = True) -> None:
         self._ns = param_ns
         self._bridge = CvBridge()
@@ -88,6 +93,9 @@ class DetectorManager:
             "device": p("detector_device", "") or None,
             "allow_download": bool(p("allow_weight_download", False)),
         }
+        self.image_topic = image_topic or CONFIG["image_topic"]  # argument: tests only
+        # stamp of the published messages: arrival time unless ~detection_stamp:=image
+        self.use_image_stamp = str(p("detection_stamp", "now")).lower() == "image"
         # runtime-tunable (also exposed through dynamic_reconfigure)
         self.conf_threshold = float(p("conf_threshold", 0.25))
         self.publish_visualization = bool(p("publish_visualization", True))
@@ -96,7 +104,8 @@ class DetectorManager:
         self.mask_pub = rospy.Publisher(topic_prefix + "/mask", Image, queue_size=10)
         self.vis_pub = rospy.Publisher(topic_prefix + "/visualization", Image, queue_size=10)
 
-        rospy.loginfo(f"[detector] config {CONFIG['path']}: modes {sorted(MODES)}")
+        rospy.loginfo(f"[detector] config {CONFIG['path']}: modes {sorted(MODES)}; "
+                      f"image topic {self.image_topic}")
         if use_reconfigure:
             from dynamic_reconfigure.server import Server
             from spot.cfg import DetectorConfig
@@ -110,9 +119,10 @@ class DetectorManager:
             if spec is not None:
                 self._load_and_swap(spec)
 
-        # buff_size: large images, queue_size=1: always process the newest frame
-        self._sub = rospy.Subscriber(image_topic, Image, self._image_cb,
-                                     queue_size=1, buff_size=2 ** 24)
+        # queue_size=1: always process the newest frame. buff_size must hold one
+        # whole message or rospy lags behind (2880x1440 bgr8 is 12.4 MB).
+        self._sub = rospy.Subscriber(self.image_topic, Image, self._image_cb,
+                                     queue_size=1, buff_size=2 ** 25)
 
     # ------------------------------------------------------------------ state
 
@@ -183,7 +193,7 @@ class DetectorManager:
 
         self._loading_spec = spec
         if first_call:
-            # startup: block like the old code did, but never crash spot_base
+            # startup: block like the old code did, but never crash the node
             self._load_and_swap(spec)
         else:
             self._loader = threading.Thread(target=self._load_and_swap, args=(spec,),
@@ -235,6 +245,7 @@ class DetectorManager:
     # --------------------------------------------------------------- runtime
 
     def _image_cb(self, msg: Image) -> None:
+        arrival = rospy.Time.now()  # before conversion / inference
         if not self._active:
             return
         try:
@@ -242,7 +253,8 @@ class DetectorManager:
         except CvBridgeError as e:
             rospy.logerr_throttle(5, f"[detector] cv_bridge: {e}")
             return
-        stamp = msg.header.stamp if not msg.header.stamp.is_zero() else rospy.Time.now()
+        use_image_stamp = self.use_image_stamp and not msg.header.stamp.is_zero()
+        stamp = msg.header.stamp if use_image_stamp else arrival
 
         results = []
         with self._lock:

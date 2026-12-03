@@ -28,6 +28,20 @@ def check_weights_file(path: str, allow_download: bool = False) -> None:
                                 "(set allow_weight_download:=true to let the library download it)")
 
 
+def inference_size(shape, base: int = 640) -> int:
+    """Network input size (long side) for an image of `shape` (H, W, ...).
+
+    `base` is the size for ONE view. An image made of N square-ish views side
+    by side (W ~ N*H, e.g. /camera_insta = front|back fisheye, N=2) is run at
+    N*base, so every view keeps the resolution it would have on its own.
+    Without this a 2880x1440 stitched image is squeezed to 640x320 and most
+    objects are lost. 16:9 images (N = 1) are unaffected.
+    """
+    h, w = int(shape[0]), int(shape[1])
+    n = max(1, max(h, w) // max(1, min(h, w)))
+    return int(base) * n
+
+
 @dataclass
 class Detection:
     """One detected object, in ORIGINAL image pixel coordinates."""
