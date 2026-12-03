@@ -95,12 +95,6 @@ rosrun spot spot_base.py
 
 # Detector (own node, see "Object Detection")
 rosrun spot yolo_detector.py
-
-# Terminal 3 — Camera image publisher
-rosrun spot img_pub.py
-
-# Terminal 4 — Pose and odometry republisher
-rosrun spot publisher.py
 ```
 
 ### Keyboard Teleop (highest priority)

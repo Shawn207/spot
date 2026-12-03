@@ -16,7 +16,6 @@ find_package(catkin REQUIRED COMPONENTS
   cv_bridge
   rospy
   vision_msgs
-  message_generation
   pcl_conversions
   tf2_ros
   dynamic_reconfigure
@@ -60,10 +59,6 @@ catkin_python_setup()
 ##   * add every package in MSG_DEP_SET to generate_messages(DEPENDENCIES ...)
 
 ## Generate messages in the 'msg' folder
-add_message_files(
-  FILES
-  SemanticLabel.msg
-)
 
 ## Generate services in the 'srv' folder
 # add_service_files(
@@ -80,10 +75,6 @@ add_message_files(
 # )
 
 ## Generate added messages and services with any dependencies listed here
-generate_messages(
-  DEPENDENCIES
-  std_msgs
-)
 
 ################################################
 ## Declare ROS dynamic reconfigure parameters ##
@@ -117,7 +108,7 @@ generate_dynamic_reconfigure_options(
 catkin_package(
 #  INCLUDE_DIRS include
 #  LIBRARIES spot
- CATKIN_DEPENDS rospy std_msgs sensor_msgs geometry_msgs cv_bridge nav_msgs vision_msgs message_runtime tf2_ros dynamic_reconfigure
+ CATKIN_DEPENDS rospy std_msgs sensor_msgs geometry_msgs cv_bridge nav_msgs vision_msgs tf2_ros dynamic_reconfigure
 #  DEPENDS system_lib
 )
 
@@ -171,13 +162,8 @@ include_directories(
 
 # ros nodes
 catkin_install_python(PROGRAMS
-  scripts/publisher.py
-  scripts/img_pub.py
   scripts/spot_base.py
   scripts/spot_teleop_keyboard.py
-  scripts/yolo_res_pub.py
-  scripts/uav_yolo_res_pub.py
-  scripts/repub_lidar_debug.py
   scripts/yolo_detector.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
