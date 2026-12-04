@@ -1,0 +1,46 @@
+# Detector framework configuration, read by spot.detection.detection_manager
+# at startup (backend table, modes, default model, node parameters).
+# Another file can be used with the env variable SPOT_DETECTOR_CONFIG.
+
+# detection_model used when none is given (parameter detection_model)
+default_model: yolov7-sam2
+
+# The one image topic the detector subscribes.
+#   /camera_insta  insta360 front|back stitched by the camera driver (2880x1440)
+#   /spot_image    Spot's own camera (spot_base.py)
+image_topic: /camera_insta
+
+# Backend name -> implementation.
+#   class:         "python.module:ClassName" (a spot.detection.DetectorBackend);
+#                  imported only when the backend is first used
+#   weights:       model weights loaded by default. Relative paths are relative
+#                  to THIS file's folder; ~ and $ENV_VARS are expanded.
+#                  Changes take effect the next time the node starts.
+#   weights_param: node parameter to override `weights` at runtime
+#                  (empty value = use `weights` above)
+#   options:       extra keyword arguments for the backend's load(); a node
+#                  parameter of the same name overrides them at launch. Paths
+#                  written as ./ ../ ~/ or $VAR/ are resolved like `weights`.
+#
+# Weights priority: weights parameter > `weights` here
+#                   > the backend's built-in default.
+backends:
+  yolov8:
+    class: spot.detection.yolov8_backend:YOLOv8Backend
+    weights: ../models/yolov8m-seg.pt
+    weights_param: yolov8_weights
+  yolov7-sam2:
+    class: spot.detection.yolov7_sam2_backend:YOLOv7SAM2Backend
+    weights: ../models/best.7.10.pt
+    weights_param: yolov7_weights
+    options:
+      sam2_checkpoint: ../models/sam2.1_hiera_tiny.pt
+      sam2_config: configs/sam2.1/sam2.1_hiera_t.yaml   # name inside the sam2 package
+      sam2_bf16: false
+
+# detection_model value -> backends it runs (in this order). Each backend
+# publishes its own Detection2DArray, frame_id "<backend>_detections".
+modes:
+  yolov8: [yolov8]
+  yolov7-sam2: [yolov7-sam2]
+  v7+v8: [yolov8, yolov7-sam2]
